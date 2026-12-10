@@ -237,6 +237,11 @@ def build_tests(ctx: HeavyCtx, quick_only: bool = False) -> List[Test]:
     T("vlc.play_opus", "vlc", lambda: _vlc_play("opus", ["--no-video"], False), tags=["serial"])
     T("vlc.play_av1", "vlc", lambda: _vlc_play("ivf_av1", [], True), tags=["serial"])
 
+    def _vlc_full_transcode_args(out: Path) -> List[str]:
+        dst = str(out).replace("\\", "/")
+        sout = f"#transcode{{vcodec=h264,venc=x264{{preset=ultrafast}},acodec=mp4a,ab=96}}:std{{access=file,mux=ts,dst={dst}}}"
+        return ["--play-and-exit", "--sout", sout, "--sout-keep", str(ctx.media["mp4"]), "vlc://quit"]
+
     def t_vlc_transcode() -> Outcome:
         exe = ctx.tool("vlc")
         if not exe:
@@ -246,12 +251,15 @@ def build_tests(ctx: HeavyCtx, quick_only: bool = False) -> List[Test]:
         out = ctx.work / "vlc_transcode.ts"
         if out.exists():
             out.unlink()
-        dst = str(out).replace("\\", "/")
-        sout = f"#transcode{{vcodec=h264,venc=x264{{preset=ultrafast}},acodec=mp4a,ab=96}}:std{{access=file,mux=ts,dst={dst}}}"
-        args = _vlc_common(ctx) + ["--play-and-exit", "--sout", sout, "--sout-keep", str(ctx.media["mp4"]), "vlc://quit"]
+        ok_marker = ctx.work / "vlc_transcode_ok"      # read by vlc.transcode_crash_matrix
+        if ok_marker.exists():
+            ok_marker.unlink()
+        args = _vlc_common(ctx) + _vlc_full_transcode_args(out)
         r = ctx.run(exe, args, timeout=300)
         if r.exc or r.timed_out:
             return Outcome.from_run(r)
+        if not is_crash(r.returncode):
+            ok_marker.write_text("ok", encoding="utf-8")
         if is_crash(r.returncode):
             if out.exists() and out.stat().st_size >= 1000:
                 size = out.stat().st_size
@@ -275,6 +283,137 @@ def build_tests(ctx: HeavyCtx, quick_only: bool = False) -> List[Test]:
             return Outcome.failed("transcode produced no/empty output: " + "\n  ".join(_vlc_log_problems(r.output)[:5]), r)
         return Outcome.passed(f"stream output transcode -> {out.stat().st_size} B", r)
     T("vlc.transcode_sout", "vlc", t_vlc_transcode, tags=["serial"], soft=True)
+
+    def _find_gdb() -> Optional[Path]:
+        """gdb.exe from the MABS msys64 tree (ucrt64/mingw64/clang64) or PATH, if any."""
+        import shutil
+        if ctx.root:
+            for sub in ("ucrt64", "mingw64", "clang64", "usr"):
+                p = ctx.root / "msys64" / sub / "bin" / ("gdb" + EXE)
+                if p.exists():
+                    return p
+        g = shutil.which("gdb")
+        return Path(g) if g else None
+
+    def t_vlc_transcode_matrix() -> Outcome:
+        """Only meaningful when transcode_sout crashed on shutdown: re-run audio-only transcodes
+        swapping one thing at a time (encoder module, channel layout, muxer, source decoder) so
+        the crash can be pinned to a component, then - if gdb is available - capture a backtrace
+        of the original crashing command."""
+        exe = ctx.tool("vlc")
+        if not exe:
+            return Outcome.skip("vlc not found")
+        marker = ctx.work / "vlc_transcode.ts"
+        full_ok = (ctx.work / "vlc_transcode_ok").exists()
+        if full_ok or not marker.exists():
+            return Outcome.skip("transcode_sout did not crash (or did not run) - nothing to isolate")
+        if not ctx.media.has("mp4"):
+            return Outcome.skip("test media missing")
+        variants = [
+            # name,                 input key, extra vlc args,         transcode options,                                  mux
+            ("audio_only_fdkaac",   "mp4",  [],                        "acodec=mp4a,ab=96",                                "ts"),
+            ("fdkaac_stereo",       "mp4",  [],                        "acodec=mp4a,ab=96,channels=2",                     "ts"),
+            ("fdkaac_mux_mp4",      "mp4",  [],                        "acodec=mp4a,ab=96",                                "mp4"),
+            ("avcodec_aac_encoder", "mp4",  [],                        "acodec=mp4a,ab=96,aenc=avcodec{codec=aac}",        "ts"),
+            ("mp3_encoder",         "mp4",  [],                        "acodec=mp3,ab=96",                                 "ts"),
+            ("opus_encoder",        "mp4",  [],                        "acodec=opus,ab=96",                                "ts"),
+            ("fdkaac_from_opus",    "opus", [],                        "acodec=mp4a,ab=96",                                "ts"),
+            ("fdkaac_from_flac",    "mkv",  ["--audio-track", "1"],    "acodec=mp4a,ab=96",                                "ts"),
+            ("fdkaac_no_afterburn", "mp4",  [],                        "acodec=mp4a,ab=96,aenc=fdkaac{afterburner=0}",     "ts"),
+        ]
+        rows = []
+        runs = []
+        crashed = []
+        clean = []
+        for name, key, extra, opts, mux in variants:
+            if not ctx.media.has(key):
+                rows.append(f"{name:22s} skip (media '{key}' missing)")
+                continue
+            outp = ctx.work / f"vlc_tm_{name}.{mux}"
+            if outp.exists():
+                outp.unlink()
+            dst = str(outp).replace("\\", "/")
+            sout = f"#transcode{{vcodec=none,{opts}}}:std{{access=file,mux={mux},dst={dst}}}"
+            r = ctx.run(exe, _vlc_common(ctx) + extra + ["--play-and-exit", "--no-video", "--sout", sout, "--sout-keep",
+                                                          str(ctx.media[key]), "vlc://quit"], timeout=180)
+            runs.append(r)
+            size = outp.stat().st_size if outp.exists() else 0
+            enc = re.search(r'using (?:audio )?encoder module "(\w+)"', r.output)
+            encname = enc.group(1) if enc else "?"
+            if r.timed_out:
+                verdict = "TIMEOUT"
+            elif is_crash(r.returncode):
+                verdict = "CRASH " + describe_exit(r.returncode)
+                crashed.append(name)
+            elif size < 200:
+                verdict = f"exit {r.returncode}, no output ({size} B) - variant not usable"
+            else:
+                verdict = f"clean (exit {r.returncode}, {size} B)"
+                clean.append(name)
+            rows.append(f"{name:22s} enc={encname:8s} {verdict}")
+        # ---- interpretation
+        notes = []
+        if "audio_only_fdkaac" in crashed:
+            notes.append("audio-only reproduces it: video/x264 are not involved")
+        elif "audio_only_fdkaac" in clean:
+            notes.append("audio-only does NOT crash: needs the video ES too (shutdown ordering between the two transcode tracks)")
+        if "avcodec_aac_encoder" in clean and "audio_only_fdkaac" in crashed:
+            notes.append("swapping the encoder to avcodec/aac fixes it -> fdkaac module / libfdk-aac teardown")
+        if "avcodec_aac_encoder" in crashed and "mp3_encoder" in crashed:
+            notes.append("every audio encoder crashes -> generic transcode audio drain/teardown or the audio decoder, not fdk-aac")
+        if "fdkaac_mux_mp4" in clean and "audio_only_fdkaac" in crashed:
+            notes.append("mux=mp4 is clean -> the ts muxer's handling of the drained audio blocks")
+        if "fdkaac_from_opus" in clean and "fdkaac_from_flac" in clean and "audio_only_fdkaac" in crashed:
+            notes.append("other source decoders are clean -> avcodec AAC decoder teardown (merged ffmpeg plugin)")
+        if "fdkaac_stereo" in clean and "audio_only_fdkaac" in crashed:
+            notes.append("stereo is clean, mono crashes -> channel-layout specific path (mono, 48 kHz, 96 kb/s)")
+        if "fdkaac_no_afterburn" in clean and "audio_only_fdkaac" in crashed:
+            notes.append("afterburner=0 is clean -> libfdk-aac afterburner code")
+        # ---- backtrace of the original crashing command, if gdb is around
+        gdb = _find_gdb()
+        bt_summary = ""
+        if gdb:
+            if crashed:
+                # smallest reproducer first
+                v = next(v for v in variants if v[0] == crashed[0])
+                outp = ctx.work / f"vlc_tm_gdb.{v[4]}"
+                dst = str(outp).replace("\\", "/")
+                sout = f"#transcode{{vcodec=none,{v[3]}}}:std{{access=file,mux={v[4]},dst={dst}}}"
+                vlc_args = _vlc_common(ctx) + v[2] + ["--play-and-exit", "--no-video", "--sout", sout, "--sout-keep",
+                                                      str(ctx.media[v[1]]), "vlc://quit"]
+            else:
+                # nothing smaller crashes: trace the original video+audio command
+                vlc_args = _vlc_common(ctx) + _vlc_full_transcode_args(ctx.work / "vlc_tm_gdb.ts")
+            gargs = ["-q", "-batch", "-return-child-result", "-ex", "set pagination off", "-ex", "set confirm off",
+                     "-ex", "set print thread-events off", "-ex", "run", "-ex", "info threads",
+                     "-ex", "thread apply all bt 30", "--args", str(exe)] + vlc_args
+            # _NO_DEBUG_HEAP: keep the normal NT heap under the debugger, otherwise the crash may change/vanish
+            rg = ctx.run(gdb, gargs, timeout=600, env_extra={"_NO_DEBUG_HEAP": "1", "PWD": str(ctx.work)},
+                         stdin_data=b"\n" * 8)
+            runs.append(rg)
+            (ctx.work / "vlc_transcode_gdb.txt").write_text(rg.output, encoding="utf-8", errors="replace")
+            sig = re.search(r"(Thread \d+ received signal.*|Program received signal.*|received signal .*)", rg.output)
+            frames = re.findall(r"^#\d+\s+.*$", rg.output, re.M)
+            if not sig and not is_crash(rg.returncode):
+                bt_summary = (f"gdb: vlc exited {describe_exit(rg.returncode)} under the debugger (no crash) - timing/heap-layout "
+                              "dependent; full gdb log in work/heavy/vlc_transcode_gdb.txt")
+            else:
+                bt_summary = "gdb: " + (sig.group(1).strip() if sig else f"exit {describe_exit(rg.returncode)}") + \
+                             (("\n    " + "\n    ".join(f[:150] for f in frames[:14])) if frames else " (no frames)") + \
+                             "\n    (full gdb log: work/heavy/vlc_transcode_gdb.txt)"
+        else:
+            bt_summary = ("no gdb.exe found (msys64\\{ucrt64,mingw64}\\bin or PATH) - install with "
+                          "`pacman -S mingw-w64-ucrt-x86_64-gdb` in the MABS msys2 shell to get a backtrace next run")
+        msg = "variants:\n  " + "\n  ".join(rows)
+        if notes:
+            msg += "\n  => " + "\n  => ".join(notes)
+        if bt_summary:
+            msg += "\n  " + bt_summary
+        if not crashed:
+            return Outcome.warn("none of the audio-only variants crash; the shutdown crash needs video+audio together\n  " + msg, *runs)
+        return Outcome.warn(msg, *runs)
+    T("vlc.transcode_crash_matrix", "vlc", t_vlc_transcode_matrix, tags=["serial"], soft=True,
+      desc="only runs when transcode_sout crashed: isolates the crash per component and grabs a gdb backtrace")
 
     def t_vlc_preparser() -> Outcome:
         exe = ctx.vlc_dir / ("vlc-preparser" + EXE) if ctx.vlc_dir else None
