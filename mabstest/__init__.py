@@ -2,4 +2,4 @@
 
 Pure standard library, Python 3.9+. Entry point: ../mabs_test.py
 """
-__version__ = "0.1.6"
+__version__ = "0.1.7"
