@@ -1,7 +1,5 @@
 # MABS binary test suite
-
-A stdlib-only Python 3.9+ harness that exercises the binaries produced by a media-autobuild_suite run (`F:\mabs\local64\...`) and tells you what actually works, what crashes, and what is merely quirky.
- 
+*A stdlib-only Python 3.9+ harness that exercises the binaries produced by a media-autobuild_suite run (`F:\mabs\local64\...`) and tells you what actually works, what crashes, and what is merely quirky.*
 
 **Status note:** v0.1.7. Developed on Linux (ffmpeg 5.1 + fake tool tree + real Windows PE files) and iterated against three real runs on a Windows 10 VPS (no GPU, ffmpeg N-129645 / ffmpeg 8 era). The v0.1.2 Windows run ended at 724 PASS / 1 FAIL / 60 WARN / 3 SKIP in 141 s. Of those, the FAIL (liblc3 round-trip) and 11 WARNs were test-recipe problems or known upstream ffmpeg quirks and are handled in v0.1.3: liblc3 is encoded from a WAV file (the lc3 muxer writes a bogus length for lavfi input), real_144 goes to Matroska (the rm demuxer only returns the first frame), libastcenc uses the `astc` muxer, xHE-AAC is decoded with libfdk_aac, harmless demuxer log noise of wsaud/g726/amv is ignored, libdavs2 is re-checked single-threaded, sofalizer gets a small SOFA file (downloaded once; SKIP with `--no-network`), lensfun looks for the suite's own database directory, ladspa SKIPs when no plugins are installed, and `ilbc_at` is SKIPped on Windows with the reason (it aborts inside ffmpeg; fix proposed in the suite fork). vlc.transcode_sout now re-runs with `acodec=none` when `vlc.exe` crashes on shutdown, to tell whether the audio encoder is involved. The remaining WARNs are expected to be hardware (36 GPU-only codecs/hwaccels/filters), librist same-host loopback (reproduced on Linux) and VLC's shutdown crash.
  
